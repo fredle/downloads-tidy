@@ -26,6 +26,9 @@ pub struct Settings {
     /// Leave files modified within this many minutes alone.
     #[serde(default = "default_quiet")]
     pub quiet_minutes: u32,
+    /// Display language; `None` follows Windows.
+    #[serde(default)]
+    pub language: Option<crate::i18n::Lang>,
 }
 
 fn default_true() -> bool {
@@ -50,6 +53,7 @@ impl Default for Settings {
             schedule_enabled: false,
             schedule_minutes: default_interval(),
             quiet_minutes: default_quiet(),
+            language: None,
         }
     }
 }

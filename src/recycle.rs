@@ -58,9 +58,9 @@ fn has_recycle_bin(path: &Path) -> bool {
 
 /// Never deletes permanently: refuses on drives without a Recycle Bin, and
 /// asks (failing if declined) when the bin can't take a file.
-pub fn send(path: &Path) -> Result<(), String> {
+pub fn send(path: &Path) -> Result<(), crate::tidy::Problem> {
     if !has_recycle_bin(path) {
-        return Err("This drive has no Recycle Bin, so the file was left in place.".into());
+        return Err(crate::tidy::Problem::NoRecycleBin);
     }
     // pFrom is a list of paths, each NUL terminated, ended by an extra NUL.
     let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -79,7 +79,7 @@ pub fn send(path: &Path) -> Result<(), String> {
     // SAFETY: `op` is fully initialised and `from` outlives the call.
     let code = unsafe { SHFileOperationW(&mut op) };
     if code != 0 || op.any_aborted != 0 {
-        return Err(format!("Recycle Bin refused the file (code {code:#x})"));
+        return Err(crate::tidy::Problem::BinRefused(format!("{code:#x}")));
     }
     Ok(())
 }
@@ -102,7 +102,7 @@ mod tests {
     fn refuses_where_there_is_no_recycle_bin() {
         // A UNC path is never a local fixed drive; must refuse, not delete.
         let err = super::send(Path::new(r"\\nonexistent-host\share\file.txt")).unwrap_err();
-        assert!(err.contains("no Recycle Bin"));
+        assert!(matches!(err, crate::tidy::Problem::NoRecycleBin));
     }
 
     #[test]

@@ -2,8 +2,9 @@
 //! the optional scheduled run. The footer with the auto-update toggle and
 //! version is required on every factory app.
 
+use crate::i18n::{Lang, Strings, fill};
 use crate::rules::{self, Action, Dest, Plan, Rule};
-use crate::tidy::{self, RunLog};
+use crate::tidy::{self, Problem, RunLog};
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,7 +24,7 @@ pub fn run(_args: Vec<String>) -> eframe::Result<()> {
     eframe::run_native(
         "Downloads Tidy",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
     )
 }
 
@@ -48,15 +49,19 @@ pub struct App {
     tab: Tab,
     /// Folder text box contents (committed to settings on change).
     folder_text: String,
-    plan: Option<Result<Plan, String>>,
+    plan: Option<Result<Plan, Problem>>,
     status: Option<Status>,
     log: Option<RunLog>,
     next_auto: Option<Instant>,
+    lang: Lang,
+    t: &'static Strings,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
         let mut settings = crate::settings::load();
+        let lang = settings.language.unwrap_or_else(Lang::system);
+        crate::theme::install_fonts(ctx, &[lang, Lang::system()]);
         if settings.folder.trim().is_empty() {
             settings.folder = crate::settings::default_folder();
         }
@@ -64,12 +69,18 @@ impl App {
             folder_text: settings.folder.clone(),
             settings,
             version: crate::update::current_version(),
-            feedback: Default::default(),
+            feedback: {
+                let mut f = crate::feedback::Feedback::default();
+                f.set_texts(lang.feedback_texts());
+                f
+            },
             tab: Tab::Preview,
             plan: None,
             status: None,
             log: tidy::load_log(),
             next_auto: None,
+            lang,
+            t: lang.strings(),
         };
         app.refresh();
         app
@@ -79,14 +90,24 @@ impl App {
         PathBuf::from(self.folder_text.trim())
     }
 
+    fn set_language(&mut self, lang: Lang, ctx: &egui::Context) {
+        self.feedback.set_texts(lang.feedback_texts());
+        self.lang = lang;
+        self.t = lang.strings();
+        self.status = None;
+        crate::theme::install_fonts(ctx, &[lang, Lang::system()]);
+        self.settings.language = Some(lang);
+        self.save();
+    }
+
     fn save(&self) {
         crate::settings::save(&self.settings);
     }
 
-    fn compute_plan(&self) -> Result<Plan, String> {
+    fn compute_plan(&self) -> Result<Plan, Problem> {
         let folder = self.folder();
         if self.folder_text.trim().is_empty() {
-            return Err("Choose a folder to tidy.".into());
+            return Err(Problem::ChooseFolder);
         }
         let files = tidy::scan(&folder)?;
         Ok(rules::plan(
@@ -105,16 +126,17 @@ impl App {
 
     /// Carry out the previewed plan and record it in the undo log.
     fn tidy_now(&mut self, scheduled: bool) {
+        let t = self.t;
         let plan = match self.compute_plan() {
             Ok(p) => p,
             Err(e) => {
-                self.status = Some(Status::Error(e));
+                self.status = Some(Status::Error(e.text(t)));
                 return;
             }
         };
         if plan.moves.is_empty() {
             if !scheduled {
-                self.status = Some(Status::Info("Nothing to do.".into()));
+                self.status = Some(Status::Info(t.nothing_to_do.into()));
             }
             self.refresh();
             return;
@@ -129,15 +151,17 @@ impl App {
             tidy::save_log(&log);
             self.log = Some(log);
         }
-        let prefix = if scheduled { "Scheduled run: " } else { "" };
-        self.status = Some(if outcome.errors.is_empty() {
-            Status::Info(format!("{prefix}Tidied {done} file(s). You can undo this on the Undo tab."))
-        } else {
-            Status::Error(format!(
-                "{prefix}Tidied {done} file(s); {} failed. {}",
-                outcome.errors.len(),
-                outcome.errors.first().cloned().unwrap_or_default()
-            ))
+        let n = done.to_string();
+        self.status = Some(match outcome.errors.first() {
+            None => Status::Info(fill(if scheduled { t.tidied_sched } else { t.tidied }, &[("n", &n)])),
+            Some((name, problem)) => Status::Error(fill(
+                if scheduled { t.tidied_failed_sched } else { t.tidied_failed },
+                &[
+                    ("n", &n),
+                    ("f", &outcome.errors.len().to_string()),
+                    ("err", &format!("{name}: {}", problem.text(t))),
+                ],
+            )),
         });
         self.refresh();
     }
@@ -159,25 +183,29 @@ impl App {
             }
         }
         tidy::save_log(log);
-        let mut msg = format!("Restored {ok} file(s).");
+        let t = self.t;
+        let mut msg = fill(t.restored_n, &[("n", &ok.to_string())]);
         if failed > 0 {
-            msg.push_str(&format!(" {failed} could not be restored."));
+            msg.push(' ');
+            msg.push_str(&fill(t.restore_failed, &[("n", &failed.to_string())]));
         }
         if bin > 0 {
-            msg.push_str(&format!(" {bin} in the Recycle Bin must be restored there."));
+            msg.push(' ');
+            msg.push_str(&fill(t.restore_bin, &[("n", &bin.to_string())]));
         }
         self.status = Some(if failed > 0 { Status::Error(msg) } else { Status::Info(msg) });
         self.refresh();
     }
 
     fn restore_one(&mut self, index: usize) {
+        let t = self.t;
         let Some(log) = self.log.as_mut() else { return };
         match tidy::restore(&log.entries[index]) {
             Ok(path) => {
                 log.entries[index].restored = true;
-                self.status = Some(Status::Info(format!("Restored to {}", path.display())));
+                self.status = Some(Status::Info(fill(t.restored_to, &[("path", &path.display().to_string())])));
             }
-            Err(e) => self.status = Some(Status::Error(e)),
+            Err(e) => self.status = Some(Status::Error(e.text(t))),
         }
         tidy::save_log(log);
         self.refresh();
@@ -218,12 +246,13 @@ impl App {
     }
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         ui.horizontal(|ui| {
-            ui.label("Folder:");
+            ui.label(t.folder);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.folder_text)
                     .desired_width(ui.available_width() - 190.0)
-                    .hint_text("Path of the folder to tidy"),
+                    .hint_text(t.folder_hint),
             );
             if resp.changed() {
                 self.settings.folder = self.folder_text.trim().to_string();
@@ -231,8 +260,8 @@ impl App {
                 self.refresh();
             }
             if ui
-                .button("Use Downloads")
-                .on_hover_text("Reset to the default Downloads folder")
+                .button(t.use_downloads)
+                .on_hover_text(t.use_downloads_hint)
                 .clicked()
             {
                 self.folder_text = crate::settings::default_folder();
@@ -242,10 +271,10 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Preview, "Preview");
-            ui.selectable_value(&mut self.tab, Tab::Rules, "Rules");
-            ui.selectable_value(&mut self.tab, Tab::Undo, "Undo");
-            ui.selectable_value(&mut self.tab, Tab::Schedule, "Schedule");
+            ui.selectable_value(&mut self.tab, Tab::Preview, t.tab_preview);
+            ui.selectable_value(&mut self.tab, Tab::Rules, t.tab_rules);
+            ui.selectable_value(&mut self.tab, Tab::Undo, t.tab_undo);
+            ui.selectable_value(&mut self.tab, Tab::Schedule, t.tab_schedule);
         });
         ui.separator();
 
@@ -267,6 +296,7 @@ impl App {
     }
 
     fn preview_tab(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         let folder = self.folder();
         let mut do_refresh = false;
         let mut do_run = false;
@@ -274,40 +304,46 @@ impl App {
         match &self.plan {
             None => {}
             Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-                do_refresh = ui.button("Try again").clicked();
+                ui.colored_label(ui.visuals().error_fg_color, e.text(t));
+                do_refresh = ui.button(t.try_again).clicked();
             }
             Some(Ok(plan)) => {
                 ui.horizontal(|ui| {
+                    let size = tidy::format_size(plan.total_size());
                     let summary = if plan.moves.is_empty() {
-                        "Nothing to tidy right now.".to_string()
+                        t.nothing_to_tidy.to_string()
+                    } else if plan.recycle_count() > 0 {
+                        fill(
+                            t.summary_bin,
+                            &[
+                                ("n", &plan.move_count().to_string()),
+                                ("b", &plan.recycle_count().to_string()),
+                                ("size", &size),
+                            ],
+                        )
                     } else {
-                        let mut s = format!("{} file(s) to move", plan.move_count());
-                        if plan.recycle_count() > 0 {
-                            s.push_str(&format!(", {} to the Recycle Bin", plan.recycle_count()));
-                        }
-                        format!("{s} ({})", tidy::format_size(plan.total_size()))
+                        fill(t.summary, &[("n", &plan.move_count().to_string()), ("size", &size)])
                     };
                     ui.strong(summary);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!plan.moves.is_empty(), egui::Button::new("Tidy now"))
-                            .on_hover_text("Ctrl+Enter. Nothing changes until you click this.")
+                            .add_enabled(!plan.moves.is_empty(), egui::Button::new(t.tidy_now))
+                            .on_hover_text(t.tidy_now_hint)
                             .clicked()
                         {
                             do_run = true;
                         }
-                        do_refresh = ui.button("Refresh").on_hover_text("F5").clicked();
+                        do_refresh = ui.button(t.refresh).on_hover_text("F5").clicked();
                     });
                 });
                 if plan.skipped_busy > 0 {
-                    ui.weak(format!(
-                        "{} file(s) skipped: modified in the last {} min, still downloading, or open in another program.",
-                        plan.skipped_busy, self.settings.quiet_minutes
+                    ui.weak(fill(
+                        t.skipped_busy,
+                        &[("n", &plan.skipped_busy.to_string()), ("m", &self.settings.quiet_minutes.to_string())],
                     ));
                 }
                 if plan.unmatched > 0 {
-                    ui.weak(format!("{} file(s) match no rule and stay where they are.", plan.unmatched));
+                    ui.weak(fill(t.unmatched, &[("n", &plan.unmatched.to_string())]));
                 }
                 ui.add_space(4.0);
 
@@ -315,26 +351,26 @@ impl App {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         if !self.settings.rules.iter().any(|r| r.enabled) {
-                            ui.label("No rules are switched on. Open the Rules tab to enable some.");
+                            ui.label(t.no_rules_on);
                         } else if plan.skipped_busy + plan.unmatched == 0 {
-                            ui.label("This folder is already tidy.");
+                            ui.label(t.already_tidy);
                         } else {
-                            ui.label("No file matches a rule yet. Check the Rules tab.");
+                            ui.label(t.no_match);
                         }
                     });
                 } else {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         egui::Grid::new("preview").striped(true).num_columns(4).spacing([14.0, 4.0]).show(ui, |ui| {
-                            ui.strong("File");
-                            ui.strong("Size");
-                            ui.strong("Goes to");
-                            ui.strong("Rule");
+                            ui.strong(t.col_file);
+                            ui.strong(t.col_size);
+                            ui.strong(t.col_goes_to);
+                            ui.strong(t.col_rule);
                             ui.end_row();
                             for m in &plan.moves {
                                 ui.label(&m.name);
                                 ui.label(tidy::format_size(m.size));
                                 match &m.dest {
-                                    Dest::Recycle => ui.colored_label(ui.visuals().warn_fg_color, "Recycle Bin"),
+                                    Dest::Recycle => ui.colored_label(ui.visuals().warn_fg_color, t.recycle_bin),
                                     Dest::Folder(p) => {
                                         let rel = p.strip_prefix(&folder).unwrap_or(p);
                                         ui.label(rel.display().to_string())
@@ -358,20 +394,21 @@ impl App {
     }
 
     fn rules_tab(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         let mut dirty = false;
         let mut remove = None;
         let mut swap: Option<(usize, usize)> = None;
         let count = self.settings.rules.len();
 
         ui.horizontal(|ui| {
-            ui.weak("The first matching rule wins, so order matters.");
+            ui.weak(t.rules_order_hint);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Reset to defaults").clicked() {
+                if ui.button(t.reset_defaults).clicked() {
                     self.settings.rules = rules::default_rules();
                     dirty = true;
                 }
-                if ui.button("Add rule").clicked() {
-                    self.settings.rules.push(Rule::new_move("New rule", "", "Sorted"));
+                if ui.button(t.add_rule).clicked() {
+                    self.settings.rules.push(Rule::new_move(t.new_rule, "", "Sorted"));
                     dirty = true;
                 }
             });
@@ -380,7 +417,7 @@ impl App {
 
         if count == 0 {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.label("No rules yet. Add one to start sorting."));
+            ui.vertical_centered(|ui| ui.label(t.no_rules_yet));
         }
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -388,34 +425,42 @@ impl App {
                 ui.group(|ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        dirty |= ui.checkbox(&mut rule.enabled, "").on_hover_text("Rule on/off").changed();
+                        dirty |= ui.checkbox(&mut rule.enabled, "").on_hover_text(t.rule_on_off).changed();
                         dirty |= ui
-                            .add(egui::TextEdit::singleline(&mut rule.name).desired_width(200.0).hint_text("Rule name"))
+                            .add(egui::TextEdit::singleline(&mut rule.name).desired_width(200.0).hint_text(t.rule_name_hint))
                             .changed();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Remove").clicked() {
+                            if ui.small_button(t.remove).clicked() {
                                 remove = Some(i);
                             }
-                            if ui.add_enabled(i + 1 < count, egui::Button::new("Down").small()).clicked() {
+                            if ui.add_enabled(i + 1 < count, egui::Button::new(t.down).small()).clicked() {
                                 swap = Some((i, i + 1));
                             }
-                            if ui.add_enabled(i > 0, egui::Button::new("Up").small()).clicked() {
+                            if ui.add_enabled(i > 0, egui::Button::new(t.up).small()).clicked() {
                                 swap = Some((i, i - 1));
                             }
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label("File types:");
+                        ui.label(t.file_types);
                         dirty |= ui
                             .add(
                                 egui::TextEdit::singleline(&mut rule.extensions)
                                     .desired_width(ui.available_width() - 130.0)
-                                    .hint_text("jpg, png, pdf  (blank = any type)"),
+                                    .hint_text(t.ext_hint),
                             )
                             .changed();
-                        egui::ComboBox::from_id_salt(("group", i)).selected_text("Add group").show_ui(ui, |ui| {
-                            for (name, exts) in rules::GROUPS {
-                                if ui.selectable_label(false, *name).clicked() {
+                        egui::ComboBox::from_id_salt(("group", i)).selected_text(t.add_group).show_ui(ui, |ui| {
+                            let names = [
+                                t.group_images,
+                                t.group_documents,
+                                t.group_archives,
+                                t.group_installers,
+                                t.group_video,
+                                t.group_audio,
+                            ];
+                            for ((_, exts), name) in rules::GROUPS.iter().zip(names) {
+                                if ui.selectable_label(false, name).clicked() {
                                     rule.extensions = rules::add_group(&rule.extensions, exts);
                                     dirty = true;
                                 }
@@ -423,24 +468,24 @@ impl App {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Older than");
+                        ui.label(t.older_than);
                         dirty |= ui
-                            .add(egui::DragValue::new(&mut rule.min_age_days).range(0..=3650).suffix(" days"))
+                            .add(egui::DragValue::new(&mut rule.min_age_days).range(0..=3650).suffix(t.days_suffix))
                             .changed();
-                        ui.label("   Larger than");
+                        ui.label(format!("   {}", t.larger_than));
                         dirty |= ui
                             .add(egui::DragValue::new(&mut rule.min_size_mb).range(0..=1_000_000).suffix(" MB"))
                             .changed();
-                        ui.weak("(0 = any)");
+                        ui.weak(t.any_hint);
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Then");
+                        ui.label(t.then);
                         let mut recycle = rule.action == Action::Recycle;
                         egui::ComboBox::from_id_salt(("action", i))
-                            .selected_text(if recycle { "Send to Recycle Bin" } else { "Move to folder" })
+                            .selected_text(if recycle { t.send_to_bin } else { t.move_to_folder })
                             .show_ui(ui, |ui| {
-                                dirty |= ui.selectable_value(&mut recycle, false, "Move to folder").changed();
-                                dirty |= ui.selectable_value(&mut recycle, true, "Send to Recycle Bin").changed();
+                                dirty |= ui.selectable_value(&mut recycle, false, t.move_to_folder).changed();
+                                dirty |= ui.selectable_value(&mut recycle, true, t.send_to_bin).changed();
                             });
                         match (&rule.action, recycle) {
                             (Action::MoveTo(_), true) => rule.action = Action::Recycle,
@@ -449,10 +494,10 @@ impl App {
                         }
                         if let Action::MoveTo(folder) = &mut rule.action {
                             dirty |= ui
-                                .add(egui::TextEdit::singleline(folder).desired_width(180.0).hint_text("Subfolder name"))
+                                .add(egui::TextEdit::singleline(folder).desired_width(180.0).hint_text(t.subfolder_hint))
                                 .changed();
                             if rules::sanitize_subfolder(folder).is_none() {
-                                ui.colored_label(ui.visuals().error_fg_color, "Needs a plain subfolder name");
+                                ui.colored_label(ui.visuals().error_fg_color, t.needs_plain);
                             }
                         }
                     });
@@ -475,9 +520,10 @@ impl App {
     }
 
     fn undo_tab(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         let Some(log) = &self.log else {
             ui.add_space(24.0);
-            ui.vertical_centered(|ui| ui.label("No tidy run yet. When you run one, you can undo it here."));
+            ui.vertical_centered(|ui| ui.label(t.no_run_yet));
             return;
         };
         let pending = log.entries.iter().filter(|e| !e.restored && e.moved_to.is_some()).count();
@@ -488,22 +534,25 @@ impl App {
         let mut open_bin = false;
 
         ui.horizontal(|ui| {
-            ui.strong(format!("Last run: {} ({} file(s))", tidy::format_ago(ago), log.entries.len()));
+            ui.strong(fill(
+                t.last_run,
+                &[("ago", &tidy::format_ago(ago, t)), ("n", &log.entries.len().to_string())],
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(pending > 0, egui::Button::new("Undo whole run"))
+                    .add_enabled(pending > 0, egui::Button::new(t.undo_whole))
                     .on_hover_text("Ctrl+Z")
                     .clicked()
                 {
                     undo_all = true;
                 }
-                if in_bin > 0 && ui.button("Open Recycle Bin").clicked() {
+                if in_bin > 0 && ui.button(t.open_bin).clicked() {
                     open_bin = true;
                 }
             });
         });
         if pending == 0 && in_bin == 0 {
-            ui.weak("Everything from this run has been put back.");
+            ui.weak(t.all_put_back);
         }
         ui.add_space(4.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -513,17 +562,17 @@ impl App {
                     ui.label(name);
                     match (&e.moved_to, e.restored) {
                         (_, true) => {
-                            ui.weak("Restored");
+                            ui.weak(t.restored);
                         }
                         (None, false) => {
-                            ui.colored_label(ui.visuals().warn_fg_color, "In Recycle Bin (restore from there)");
+                            ui.colored_label(ui.visuals().warn_fg_color, t.in_bin_row);
                         }
                         (Some(p), false) => {
                             let dir = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
-                            ui.weak(format!("Now in {}", dir.unwrap_or_default()));
+                            ui.weak(fill(t.now_in, &[("dir", &dir.unwrap_or_default())]));
                         }
                     }
-                    if !e.restored && e.moved_to.is_some() && ui.small_button("Restore").clicked() {
+                    if !e.restored && e.moved_to.is_some() && ui.small_button(t.restore).clicked() {
                         restore = Some(i);
                     }
                     ui.end_row();
@@ -542,10 +591,11 @@ impl App {
     }
 
     fn schedule_tab(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         let mut dirty = false;
         ui.add_space(4.0);
         if ui
-            .checkbox(&mut self.settings.schedule_enabled, "Tidy automatically while Downloads Tidy is open")
+            .checkbox(&mut self.settings.schedule_enabled, t.sched_auto)
             .changed()
         {
             self.next_auto = None;
@@ -553,9 +603,9 @@ impl App {
         }
         ui.add_enabled_ui(self.settings.schedule_enabled, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Run every");
+                ui.label(t.run_every);
                 if ui
-                    .add(egui::DragValue::new(&mut self.settings.schedule_minutes).range(5..=10_080).suffix(" minutes"))
+                    .add(egui::DragValue::new(&mut self.settings.schedule_minutes).range(5..=10_080).suffix(t.minutes_suffix))
                     .changed()
                 {
                     self.next_auto = None;
@@ -564,15 +614,15 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            ui.label("Leave files alone if modified in the last");
+            ui.label(t.leave_alone);
             dirty |= ui
-                .add(egui::DragValue::new(&mut self.settings.quiet_minutes).range(0..=1440).suffix(" minutes"))
+                .add(egui::DragValue::new(&mut self.settings.quiet_minutes).range(0..=1440).suffix(t.minutes_suffix))
                 .changed();
         });
         ui.add_space(8.0);
-        ui.weak("Applies to previews and manual runs too. Files still being downloaded or open in another program are always skipped.");
-        ui.weak("Scheduled runs happen only while this window is open (it can be minimised). The first one runs one interval after you switch it on.");
-        ui.weak("Each run is logged on the Undo tab; a run that moves nothing leaves the previous log alone.");
+        ui.weak(t.sched_note1);
+        ui.weak(t.sched_note2);
+        ui.weak(t.sched_note3);
         if dirty {
             self.save();
             self.refresh();
@@ -580,11 +630,12 @@ impl App {
     }
 
     fn footer(&mut self, ui: &mut egui::Ui) {
+        let t = self.t;
         ui.horizontal(|ui| {
             let mut auto_update = self.settings.auto_update;
             if ui
-                .checkbox(&mut auto_update, "Automatically update")
-                .on_hover_text("Checks for new versions about once a day and installs them in the background.")
+                .checkbox(&mut auto_update, t.auto_update)
+                .on_hover_text(t.auto_update_hint)
                 .changed()
             {
                 self.settings.auto_update = auto_update;
@@ -594,6 +645,20 @@ impl App {
                 ui.weak(format!("v{}", self.version));
                 ui.add_space(8.0);
                 self.feedback.link(ui);
+                ui.add_space(8.0);
+                let mut chosen = self.lang;
+                egui::ComboBox::from_id_salt("language")
+                    .selected_text(self.lang.name())
+                    .show_ui(ui, |ui| {
+                        for lang in Lang::ALL {
+                            ui.selectable_value(&mut chosen, lang, lang.name());
+                        }
+                    })
+                    .response
+                    .on_hover_text(t.language);
+                if chosen != self.lang {
+                    self.set_language(chosen, ui.ctx());
+                }
             });
         });
     }

@@ -1,6 +1,7 @@
 //! File system side: scan a folder, carry out a plan, and keep the undo log
 //! of the last run in `%LOCALAPPDATA%\DownloadsTidy\last_run.json`.
 
+use crate::i18n::{Strings, fill};
 use crate::rules::{Dest, FileInfo, PlannedMove, unique_path};
 use serde::{Deserialize, Serialize};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -10,11 +11,41 @@ use std::time::UNIX_EPOCH;
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 
+/// Why something could not be done. Kept as data so the message can be shown
+/// in whichever language the user has chosen.
+#[derive(Debug, Clone)]
+pub enum Problem {
+    ChooseFolder,
+    NoFolder,
+    CannotRead(String),
+    FileGone,
+    InBin,
+    NoRecycleBin,
+    BinRefused(String),
+    /// A message from Windows, shown as it is.
+    Os(String),
+}
+
+impl Problem {
+    pub fn text(&self, t: &Strings) -> String {
+        match self {
+            Problem::ChooseFolder => t.choose_folder.to_string(),
+            Problem::NoFolder => t.err_no_folder.to_string(),
+            Problem::CannotRead(e) => fill(t.err_cannot_read, &[("e", e)]),
+            Problem::FileGone => t.err_gone.to_string(),
+            Problem::InBin => t.err_in_bin.to_string(),
+            Problem::NoRecycleBin => t.err_no_bin.to_string(),
+            Problem::BinRefused(code) => fill(t.err_bin_refused, &[("code", code)]),
+            Problem::Os(e) => e.clone(),
+        }
+    }
+}
+
 /// List the files directly inside `folder` (subfolders are never touched).
-pub fn scan(folder: &Path) -> Result<Vec<FileInfo>, String> {
+pub fn scan(folder: &Path) -> Result<Vec<FileInfo>, Problem> {
     let read = std::fs::read_dir(folder).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "This folder does not exist.".to_string(),
-        _ => format!("Cannot read this folder: {e}"),
+        std::io::ErrorKind::NotFound => Problem::NoFolder,
+        _ => Problem::CannotRead(e.to_string()),
     })?;
     let mut files = Vec::new();
     for entry in read.flatten() {
@@ -63,7 +94,8 @@ pub struct RunLog {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub entries: Vec<Entry>,
-    pub errors: Vec<String>,
+    /// The file name and what went wrong.
+    pub errors: Vec<(String, Problem)>,
 }
 
 /// Carry out a plan. Failures are collected, never fatal to the rest.
@@ -81,33 +113,33 @@ pub fn execute(moves: &[PlannedMove]) -> Outcome {
                 rule: m.rule.clone(),
                 restored: false,
             }),
-            Err(e) => out.errors.push(format!("{}: {e}", m.name)),
+            Err(e) => out.errors.push((m.name.clone(), e)),
         }
     }
     out
 }
 
-fn move_file(src: &Path, dest: &Path) -> Result<PathBuf, String> {
+fn move_file(src: &Path, dest: &Path) -> Result<PathBuf, Problem> {
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| Problem::Os(e.to_string()))?;
     }
     // Re-check at the last moment so we never overwrite anything.
     let final_dest = unique_path(dest, &|p| p.exists());
-    std::fs::rename(src, &final_dest).map_err(|e| e.to_string())?;
+    std::fs::rename(src, &final_dest).map_err(|e| Problem::Os(e.to_string()))?;
     Ok(final_dest)
 }
 
 /// Put one moved file back where it came from.
-pub fn restore(entry: &Entry) -> Result<PathBuf, String> {
-    let from = entry.moved_to.as_ref().ok_or("It is in the Recycle Bin: restore it from there.")?;
+pub fn restore(entry: &Entry) -> Result<PathBuf, Problem> {
+    let from = entry.moved_to.as_ref().ok_or(Problem::InBin)?;
     if !from.exists() {
-        return Err("The file is no longer there.".into());
+        return Err(Problem::FileGone);
     }
     if let Some(parent) = entry.original.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| Problem::Os(e.to_string()))?;
     }
     let target = unique_path(&entry.original, &|p| p.exists());
-    std::fs::rename(from, &target).map_err(|e| e.to_string())?;
+    std::fs::rename(from, &target).map_err(|e| Problem::Os(e.to_string()))?;
     // Tidy up the subfolder if we just emptied it (fails harmlessly if not).
     if let Some(dir) = from.parent() {
         let _ = std::fs::remove_dir(dir);
@@ -152,12 +184,12 @@ pub fn format_size(bytes: u64) -> String {
     format!("{v:.1} {}", UNITS[i])
 }
 
-pub fn format_ago(secs: u64) -> String {
+pub fn format_ago(secs: u64, t: &Strings) -> String {
     match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        0..=59 => t.just_now.to_string(),
+        60..=3599 => fill(t.min_ago, &[("n", &(secs / 60).to_string())]),
+        3600..=86_399 => fill(t.h_ago, &[("n", &(secs / 3600).to_string())]),
+        _ => fill(t.days_ago, &[("n", &(secs / 86_400).to_string())]),
     }
 }
 
@@ -179,10 +211,11 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(1536), "1.5 KB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MB");
-        assert_eq!(format_ago(10), "just now");
-        assert_eq!(format_ago(120), "2 min ago");
-        assert_eq!(format_ago(7200), "2 h ago");
-        assert_eq!(format_ago(3 * 86_400), "3 days ago");
+        let t = crate::i18n::Lang::En.strings();
+        assert_eq!(format_ago(10, t), "just now");
+        assert_eq!(format_ago(120, t), "2 min ago");
+        assert_eq!(format_ago(7200, t), "2 h ago");
+        assert_eq!(format_ago(3 * 86_400, t), "3 d ago");
     }
 
     #[test]

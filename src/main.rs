@@ -7,6 +7,7 @@
 
 mod app;
 mod feedback;
+mod i18n;
 // Enough of the house theme for feedback.rs; `polish` brings the real one.
 #[path = "theme_lite.rs"]
 mod theme;
