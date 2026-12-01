@@ -423,7 +423,9 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (i, rule) in self.settings.rules.iter_mut().enumerate() {
                 ui.group(|ui| {
-                    ui.set_width(ui.available_width());
+                    // The group frame adds its own margin and stroke (and the scroll bar
+                    // needs room), so leave space or the right-hand buttons are cut off.
+                    ui.set_width((ui.available_width() - 22.0).max(200.0));
                     ui.horizontal(|ui| {
                         dirty |= ui.checkbox(&mut rule.enabled, "").on_hover_text(t.rule_on_off).changed();
                         dirty |= ui
