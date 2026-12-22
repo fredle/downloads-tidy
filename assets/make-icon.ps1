@@ -14,8 +14,8 @@ Add-Type -AssemblyName System.Drawing
 
 # The tile's gradient, top-left to bottom-right: the app's accent, lighter to
 # deeper. Keep them close in hue; the mark on top is white.
-$TileTop    = [System.Drawing.Color]::FromArgb(255, 208,84,60)
-$TileBottom = [System.Drawing.Color]::FromArgb(255, 140,44,28)
+$TileTop    = [System.Drawing.Color]::FromArgb(255, 31,74,58)
+$TileBottom = [System.Drawing.Color]::FromArgb(255, 31,74,58)
 
 function New-RoundRect([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
     $p = [System.Drawing.Drawing2D.GraphicsPath]::new()
@@ -28,22 +28,20 @@ function New-RoundRect([single]$x, [single]$y, [single]$w, [single]$h, [single]$
     $p
 }
 
-# Downloads Tidy's mark: a folder with a download arrow on it.
+# Downloads Tidy's mark: three sorted file cards stacked and aligned, each in
+# its own colour with a folder tab, on a flat deep-green tile (no white glyph).
 function Draw-Mark($g, [single]$left, [single]$top, [single]$size) {
-    $white = [System.Drawing.Color]::White
-    $b = [System.Drawing.SolidBrush]::new($white)
-    $g.FillPath($b, (New-RoundRect ($left + $size * 0.02) ($top + $size * 0.12) ($size * 0.40) ($size * 0.30) ($size * 0.07)))
-    $g.FillPath($b, (New-RoundRect ($left + $size * 0.02) ($top + $size * 0.24) ($size * 0.96) ($size * 0.66) ($size * 0.10)))
-    $c = [System.Drawing.SolidBrush]::new($TileBottom)
-    $cx = $left + $size * 0.5
-    $g.FillRectangle($c, [single]($cx - $size * 0.065), [single]($top + $size * 0.34), [single]($size * 0.13), [single]($size * 0.20))
-    $head = [System.Drawing.PointF[]]@(
-        [System.Drawing.PointF]::new($cx - $size * 0.17, $top + $size * 0.52),
-        [System.Drawing.PointF]::new($cx + $size * 0.17, $top + $size * 0.52),
-        [System.Drawing.PointF]::new($cx, $top + $size * 0.70))
-    $g.FillPolygon($c, $head)
-    $g.FillRectangle($c, [single]($cx - $size * 0.20), [single]($top + $size * 0.74), [single]($size * 0.40), [single]($size * 0.07))
-    $c.Dispose(); $b.Dispose()
+    $cols = @(
+        [System.Drawing.Color]::FromArgb(255, 243,234,216),
+        [System.Drawing.Color]::FromArgb(255, 169,208,142),
+        [System.Drawing.Color]::FromArgb(255, 242,177,59))
+    for ($i = 0; $i -lt 3; $i++) {
+        $y = $top + $size * (0.04 + 0.32 * $i)
+        $br = [System.Drawing.SolidBrush]::new($cols[$i])
+        $g.FillPath($br, (New-RoundRect ($left + $size * 0.02) $y ($size * 0.30) ($size * 0.12) ($size * 0.04)))
+        $g.FillPath($br, (New-RoundRect ($left + $size * 0.02) ($y + $size * 0.07) ($size * 0.96) ($size * 0.21) ($size * 0.06)))
+        $br.Dispose()
+    }
 }
 
 # ------------------------------------------------------- Factory plumbing
