@@ -1,6 +1,6 @@
 [package]
 name = "downloads_tidy"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Rule-based Downloads folder sorter with preview and one-click undo."
 repository = "https://github.com/fredle/downloads-tidy"
@@ -10,6 +10,7 @@ eframe = { version = "0.36.2", default-features = false, features = ["glow", "de
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 velopack = "1.2"
+tray-icon = { version = "0.26", default-features = false }
 # Already in the build through velopack; used to send in-app feedback.
 ureq = "3"
 

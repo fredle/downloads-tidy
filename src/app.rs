@@ -8,6 +8,19 @@ use crate::tidy::{self, Problem, RunLog};
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const ID_SHOW: &str = "tray-show";
+const ID_QUIT: &str = "tray-quit";
+
+/// The tray icon: the scheduled run keeps going from here when the window is
+/// closed while "tidy automatically" is on.
+struct Tray {
+    _icon: TrayIcon,
+    show_item: MenuItem,
+    quit_item: MenuItem,
+}
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 560.0;
@@ -53,6 +66,7 @@ pub struct App {
     status: Option<Status>,
     log: Option<RunLog>,
     next_auto: Option<Instant>,
+    tray: Option<Tray>,
     lang: Lang,
     t: &'static Strings,
 }
@@ -79,6 +93,7 @@ impl App {
             status: None,
             log: tidy::load_log(),
             next_auto: None,
+            tray: build_tray(ctx, lang.strings()),
             lang,
             t: lang.strings(),
         };
@@ -94,6 +109,10 @@ impl App {
         self.feedback.set_texts(lang.feedback_texts());
         self.lang = lang;
         self.t = lang.strings();
+        if let Some(tray) = &self.tray {
+            tray.show_item.set_text(self.t.tray_open);
+            tray.quit_item.set_text(self.t.tray_quit);
+        }
         self.status = None;
         crate::theme::install_fonts(ctx, &[lang, Lang::system()]);
         self.settings.language = Some(lang);
@@ -669,6 +688,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui_root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui_root.ctx().clone();
+        // Closing the window keeps the scheduled run going in the tray.
+        if self.tray.is_some() && self.settings.schedule_enabled && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.handle_shortcuts(&ctx);
         self.tick_schedule(&ctx);
         egui::Panel::bottom("footer").show(ui_root, |ui| self.footer(ui));
@@ -676,4 +700,45 @@ impl eframe::App for App {
             let feedback_ctx = ui_root.ctx().clone();
         self.feedback.show(&feedback_ctx, &self.version, false);
     }
+}
+
+fn build_tray(ctx: &egui::Context, t: &Strings) -> Option<Tray> {
+    let menu = Menu::new();
+    let show = MenuItem::with_id(ID_SHOW, t.tray_open, true, None);
+    let quit = MenuItem::with_id(ID_QUIT, t.tray_quit, true, None);
+    menu.append_items(&[&show, &quit]).ok()?;
+    // The same drawn mark as the exe icon (assets/make-icon.ps1), 64 x 64 RGBA.
+    let image = Icon::from_rgba(include_bytes!("../assets/icon-64.rgba").to_vec(), 64, 64).ok()?;
+    let icon = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Downloads Tidy")
+        .with_icon(image)
+        .build()
+        .ok()?;
+    let show_ctx = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = e
+        {
+            show_window(&show_ctx);
+        }
+    }));
+    let menu_ctx = ctx.clone();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
+        ID_SHOW => show_window(&menu_ctx),
+        ID_QUIT => std::process::exit(0),
+        _ => {}
+    }));
+    Some(Tray { _icon: icon, show_item: show, quit_item: quit })
+}
+
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
 }
